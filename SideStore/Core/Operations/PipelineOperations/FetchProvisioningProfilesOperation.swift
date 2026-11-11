@@ -92,38 +92,75 @@ class FetchProvisioningProfilesOperation: BasePipelineOperation<InstallAppOperat
         await DatabaseManager.shared.persistentContainer.performBackgroundTask { [weak self] (context) -> String? in
             guard let self else { return nil }
             let target = self.context.targetBundleIdentifier
-            let predicate = NSPredicate(
-                format: "(%K == %@) OR (%K == %@)",
+            let installedBundleID = targetAppBundle.bundleIdentifier
+
+            // Extensions are stored separately from apps. Reuse their existing resigned ID
+            // so a refresh does not register a second App ID for the same extension.
+            if targetAppBundle.fileURL.pathExtension == "appex" {
+                let fetchRequest = InstalledExtension.fetchRequest()
+                fetchRequest.predicate = NSPredicate(
+                    format: "(%K == %@) OR (%K == %@) OR (%K == %@) OR (%K == %@)",
+                    #keyPath(InstalledExtension.customBundleIdentifier), target,
+                    #keyPath(InstalledExtension.resignedBundleIdentifier), target,
+                    #keyPath(InstalledExtension.bundleIdentifier), target,
+                    #keyPath(InstalledExtension.resignedBundleIdentifier), installedBundleID
+                )
+
+                let candidates = (try? context.fetch(fetchRequest)) ?? []
+                let installedExtension = candidates.first {
+                    $0.resignedBundleIdentifier.contains(team.identifier)
+                }
+
+                let result = installedExtension?.resignedBundleIdentifier
+                self.debugLog("[FetchProvisioningProfiles] preferredBundleID result for extension \(installedBundleID): \(result ?? "nil")")
+                return result
+            }
+
+            // A default install keeps `customBundleIdentifier` empty, so matching only on
+            // custom/resigned ID misses the original bundle ID. Include it as a fallback;
+            // otherwise a self-refresh mangles the ID again instead of reusing the installed one.
+            let fetchRequest = InstalledApp.fetchRequest()
+            fetchRequest.predicate = NSPredicate(
+                format: "(%K == %@) OR (%K == %@) OR (%K == %@)",
                 #keyPath(InstalledApp.customBundleIdentifier), target,
-                #keyPath(InstalledApp.resignedBundleIdentifier), target
+                #keyPath(InstalledApp.resignedBundleIdentifier), target,
+                #keyPath(InstalledApp.bundleIdentifier), target
             )
-            guard let installedApp = InstalledApp.first(satisfying: predicate, in: context) else {
+
+            let candidates = (try? context.fetch(fetchRequest)) ?? []
+
+            func priority(_ app: InstalledApp) -> Int {
+                if app.customBundleIdentifier == target { return 0 }
+                if app.resignedBundleIdentifier == target { return 1 }
+                if app.isActive { return 2 }
+                return 3
+            }
+
+            let installedApp = candidates
+                .filter { app in
+                    // Teams match if installedApp.team has same identifier as team (or team is nil)
+                    // AND installedApp.resignedBundleIdentifier actually contains the team's identifier.
+                    (app.team?.identifier == team.identifier || app.team == nil)
+                        && app.resignedBundleIdentifier.contains(team.identifier)
+                }
+                .sorted { lhs, rhs in
+                    let lhsPriority = priority(lhs)
+                    let rhsPriority = priority(rhs)
+                    if lhsPriority != rhsPriority { return lhsPriority < rhsPriority }
+                    return lhs.refreshedDate > rhs.refreshedDate
+                }
+                .first
+
+            guard let installedApp else {
                 self.verboseLog("[FetchProvisioningProfiles] No existing InstalledApp found for target: \(target)")
                 return nil
             }
-            
-            // Teams match if installedApp.team has same identifier as team (or team is nil)
-            // AND installedApp.resignedBundleIdentifier actually contains the team's identifier.
-            let teamsMatch = (installedApp.team?.identifier == team.identifier || installedApp.team == nil)
-                             && installedApp.resignedBundleIdentifier.contains(team.identifier)
-            
-            self.verboseLog("[FetchProvisioningProfiles] preferredBundleID check: app=\(targetAppBundle.bundleIdentifier), installedResignedID=\(installedApp.resignedBundleIdentifier), installedTeam=\(installedApp.team?.identifier ?? "nil"), targetTeam=\(team.identifier), teamsMatch=\(teamsMatch)")
 
-            // TODO: @mahee96: Try to keep the debug build and release build operations similar, refactor later with proper reasoning
-            //                 for now, restricted it to debug on simulator only
-            #if DEBUG && targetEnvironment(simulator)
+            self.verboseLog("[FetchProvisioningProfiles] preferredBundleID check: app=\(targetAppBundle.bundleIdentifier), installedResignedID=\(installedApp.resignedBundleIdentifier), installedTeam=\(installedApp.team?.identifier ?? "nil"), targetTeam=\(team.identifier), target=\(target)")
 
-            let result = teamsMatch ? installedApp.resignedBundleIdentifier : nil
-            self.debugLog("[FetchProvisioningProfiles] preferredBundleID result (DEBUG simulator): \(result ?? "nil")")
+            let result = installedApp.resignedBundleIdentifier
+            self.debugLog("[FetchProvisioningProfiles] preferredBundleID result: \(result)")
             return result
-
-            #else
-            
-            let result = teamsMatch ? installedApp.resignedBundleIdentifier : nil
-            self.debugLog("[FetchProvisioningProfiles] preferredBundleID result: \(result ?? "nil")")
-            return result
-            
-            #endif
         }
     }
     
